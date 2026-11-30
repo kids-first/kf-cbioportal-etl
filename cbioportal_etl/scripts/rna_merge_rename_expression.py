@@ -55,7 +55,7 @@ def load_rsem_file(rsem_file: str) -> np.ndarray | None:
         return None
 
 
-def gene_symbols(gene_ids: pd.Index) -> np.ndarray:
+def rsem_id_to_gene_sym(gene_ids: pd.Index) -> np.ndarray:
     """Convert RSEM row IDs to just gene symbols.
 
     Example: 'ENSG000_TP53' -> 'TP53'
@@ -118,15 +118,15 @@ def load_healthy_stats(archive_path: str, expr_type: str, needed_keys: set) -> d
                 continue
             info_ref = f"Loading healthy reference {key}"
             logger.info(info_ref)
-            df = pd.read_csv(io.TextIOWrapper(file_obj), sep="\t", index_col=0)
-            symbols: np.ndarray = gene_symbols(df.index)
-            keep: np.ndarray = dedupe_by_max(symbols, df.mean(axis=1).to_numpy())
-            sub: pd.DataFrame = df.iloc[keep]
+            ref_df = pd.read_csv(io.TextIOWrapper(file_obj), sep="\t", index_col=0)
+            symbols: np.ndarray = rsem_id_to_gene_sym(ref_df.index)
+            keep: np.ndarray = dedupe_by_max(symbols, ref_df.mean(axis=1).to_numpy())
+            sub: pd.DataFrame = ref_df.iloc[keep]
             idx = pd.Index(symbols[keep])
             mu, sd = sub.mean(axis=1), sub.std(axis=1)
             mu.index, sd.index = idx, idx
             stats_by_key[key] = (mu, sd)
-            del df, sub
+            del ref_df, sub
             if len(stats_by_key) == len(needed_keys):
                 break
     return stats_by_key
@@ -240,7 +240,7 @@ if __name__ == "__main__":
     col_pos = {s: i for i, s in enumerate(loaded)}
 
     # ---- Collapse duplicate gene symbols (keep highest mean expression) ----
-    symbols: np.ndarray = gene_symbols(ref_index)
+    symbols: np.ndarray = rsem_id_to_gene_sym(ref_index)
     row_mean: np.ndarray = (np.nanmean if np.isnan(master).any() else np.mean)(master, axis=1, dtype=np.float64)
     keep: np.ndarray = dedupe_by_max(symbols, row_mean)
     master: np.ndarray = master[keep]  # contiguous copy of the kept rows only
