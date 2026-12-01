@@ -37,7 +37,10 @@ class SampleResult(NamedTuple):
 
 
 class GeneIndex:
-    """Gene intervals from a 4 column BED (chrom, start, end, gene), indexed per chromosome."""
+    """Gene intervals from a 4 column BED (chrom, start, end, gene), indexed per chromosome.
+
+    Reference used to determine whether CN calls fall within a known gene def
+    """
 
     def __init__(self, bed_path: Path) -> None:
         ref = pd.read_csv(
@@ -60,41 +63,80 @@ class GeneIndex:
     def overlaps(self, segments: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Find segment/gene overlaps (BED half-open, at least 1 bp).
 
+        See if inherited gene ref defs fall within segments, return overlap size in case tie
+        breaker needed.
+        Further background:
+          candidates ref start < a_end, and not ruled out by a running max end <= a_start
+          window_stop: number of ref genes starting before the segment ends (the only genes that
+          could overlap, since refs are sorted by start).
+          window_start: number of leading genes whose running-max end is <= segment start, i.e. they
+          all ended before the segment begins.
+          Candidates are genes in [window_start, window_stop). If the window is empty (meaning all
+          genes start before the segment ends, but also end before the segment starts) the segment
+          overlaps no gene (intergenic) and adds no pairs; a non-empty window can still hold
+          non-overlapping genes, which the size > 0 filter removes below.
+
+
+        Args:
+            segments: df with chrom start end
+
         Returns:
             Row positions in segments, gene ids, and overlap sizes in bp, ordered by segment row.
 
         """
-        a_parts: list[np.ndarray] = []
-        g_parts: list[np.ndarray] = []
-        o_parts: list[np.ndarray] = []
-        starts_all = segments["start"].to_numpy()
-        ends_all = segments["end"].to_numpy()
-        for chrom, sel in segments.groupby("chrom", sort=False).indices.items():
-            ref = self._by_chrom.get(chrom)
-            if ref is None:
+        segment_rows_parts: list[np.ndarray] = []
+        gene_id_parts: list[np.ndarray] = []
+        overlap_bp_parts: list[np.ndarray] = []
+        all_segment_starts = segments["start"].to_numpy()
+        all_segment_ends = segments["end"].to_numpy()
+        # overlaps only happen within a chromosome, so handle each chromosome's segments together
+        for chrom, chrom_segment_rows in segments.groupby("chrom", sort=False).indices.items():
+            chrom_genes = self._by_chrom.get(chrom)
+            if chrom_genes is None:
                 continue
-            r_start, r_end, r_cummax, r_gene = ref
-            a_start, a_end = starts_all[sel], ends_all[sel]
-            # candidates: ref start < a_end, and not ruled out by a running max end <= a_start
-            hi = np.searchsorted(r_start, a_end, side="left")
-            lo = np.searchsorted(r_cummax, a_start, side="right")
-            counts = np.maximum(hi - lo, 0)
-            total = int(counts.sum())
-            if not total:
+            gene_starts, gene_ends, gene_running_max_end, gene_ids = chrom_genes
+            segment_starts = all_segment_starts[chrom_segment_rows]
+            segment_ends = all_segment_ends[chrom_segment_rows]
+
+            # Candidate genes for each segment are the sorted genes in [window_start, window_stop):
+            window_stop = np.searchsorted(gene_starts, segment_ends, side="left")
+            window_start = np.searchsorted(gene_running_max_end, segment_starts, side="right")
+            # an empty window means the segment is intergenic and adds no pairs
+            candidates_per_segment = np.maximum(window_stop - window_start, 0)
+            total_pairs = int(candidates_per_segment.sum())
+            if not total_pairs:
                 continue
-            rep = np.repeat(np.arange(len(sel)), counts)
-            b = lo[rep] + np.arange(total) - np.repeat(np.cumsum(counts) - counts, counts)
-            size = np.minimum(a_end[rep], r_end[b]) - np.maximum(a_start[rep], r_start[b])
-            keep = size > 0
-            a_parts.append(sel[rep[keep]])
-            g_parts.append(r_gene[b[keep]])
-            o_parts.append(size[keep])
-        if not a_parts:
+
+            # Expand to one row per (segment, candidate gene) pair, without a Python loop:
+            # pair_segment_pos repeats each segment's position once per candidate gene, and
+            # pair_gene_pos counts up from window_start through each segment's window.
+            pair_segment_pos = np.repeat(np.arange(len(chrom_segment_rows)), candidates_per_segment)
+            first_pair_of_segment = np.cumsum(candidates_per_segment) - candidates_per_segment
+            position_within_window = np.arange(total_pairs) - np.repeat(
+                first_pair_of_segment, candidates_per_segment
+            )
+            pair_gene_pos = window_start[pair_segment_pos] + position_within_window
+
+            # A window can still hold genes that don't overlap (an earlier long gene inflates the
+            # running max), so compute the real overlap and keep only pairs sharing >= 1 bp.
+            overlap_bp = np.minimum(
+                segment_ends[pair_segment_pos], gene_ends[pair_gene_pos]
+            ) - np.maximum(segment_starts[pair_segment_pos], gene_starts[pair_gene_pos])
+            has_overlap = overlap_bp > 0
+            segment_rows_parts.append(chrom_segment_rows[pair_segment_pos[has_overlap]])
+            gene_id_parts.append(gene_ids[pair_gene_pos[has_overlap]])
+            overlap_bp_parts.append(overlap_bp[has_overlap])
+        if not segment_rows_parts:
             empty = np.empty(0, dtype=np.int64)
             return empty, empty, empty
-        a_idx = np.concatenate(a_parts)
-        order = np.argsort(a_idx, kind="stable")  # back to segment order, ref order within a segment
-        return a_idx[order], np.concatenate(g_parts)[order], np.concatenate(o_parts)[order]
+        segment_rows = np.concatenate(segment_rows_parts)
+        # back to segment order across chromosomes; stable, so genes stay in start order per segment
+        restore_order = np.argsort(segment_rows, kind="stable")
+        return (
+            segment_rows[restore_order],
+            np.concatenate(gene_id_parts)[restore_order],
+            np.concatenate(overlap_bp_parts)[restore_order],
+        )
 
 
 _GENE_INDEX: GeneIndex | None = None
@@ -192,17 +234,17 @@ def get_ctrlfreec_ploidy(cfree_info_fname: Path) -> int:
 
 def read_and_process_ctrlfreec_pval(pval_fname: Path) -> pd.DataFrame:
     """Filter ControlFreeC CNVs by p-values (both <= PVALUE) and return segments."""
-    df = _read_str_tsv(pval_fname)
-    wilcox = pd.to_numeric(df["WilcoxonRankSumTestPvalue"], errors="coerce")
-    ks = pd.to_numeric(df["KolmogorovSmirnovPvalue"], errors="coerce")
-    bed = df.iloc[:, :4][(wilcox <= PVALUE) & (ks <= PVALUE)]  # "NA" becomes NaN, so is dropped
+    cfree_pval_df = _read_str_tsv(pval_fname)
+    wilcox = pd.to_numeric(cfree_pval_df["WilcoxonRankSumTestPvalue"], errors="coerce")
+    ks = pd.to_numeric(cfree_pval_df["KolmogorovSmirnovPvalue"], errors="coerce")
+    bed = cfree_pval_df.iloc[:, :4][(wilcox <= PVALUE) & (ks <= PVALUE)]  # "NA" becomes NaN, so is dropped
     return _segments(bed.iloc[:, 0], bed.iloc[:, 1], bed.iloc[:, 2], bed.iloc[:, 3])
 
 
 def read_and_process_cnvkit_theta2_cns(cns_fname: Path) -> pd.DataFrame:
     """Process CNS file from CNVkit/theta2 and return segments, with leading chr stripped."""
-    df = _read_str_tsv(cns_fname, usecols=[0, 1, 2, 6])
-    return _segments(df.iloc[:, 0].str.removeprefix("chr"), df.iloc[:, 1], df.iloc[:, 2], df.iloc[:, 3])
+    theta2_cnvkit_df = _read_str_tsv(cns_fname, usecols=[0, 1, 2, 6])
+    return _segments(theta2_cnvkit_df.iloc[:, 0].str.removeprefix("chr"), theta2_cnvkit_df.iloc[:, 1], theta2_cnvkit_df.iloc[:, 2], theta2_cnvkit_df.iloc[:, 3])
 
 
 def read_and_process_gatk_cnv(gatk_seg_fname: Path, sample_id: str) -> tuple[pd.DataFrame, str]:
